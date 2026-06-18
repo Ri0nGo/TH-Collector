@@ -1,6 +1,25 @@
 #ifndef MODEL_H
 #define MODEL_H
 
+#include <Arduino.h>
+
+struct DeviceConfig
+{
+    String productKey;
+    String deviceKey;
+    String deviceRole;
+    String deviceName;
+    String deviceVersion;
+    String wifiSsid;
+    String wifiPassword;
+    String mqttHost;
+    int mqttPort;
+    String mqttUser;
+    String mqttPassword;
+    String espnowMasterMac;
+    int espnowFixedChannel;
+};
+
 struct TempHumData
 {
     float temperature;

@@ -3,6 +3,8 @@
 #include <WiFi.h>
 #include <PubSubClient.h>
 #include <WiFiClientSecure.h>
+#include <ArduinoJson.h>
+#include <Preferences.h>
 #include <time.h>
 #include "model.h"
 #include "utils.h"
@@ -10,32 +12,13 @@
 // 定义DHT11连接的引脚和类型
 #define DHTPIN 2      // 数据引脚连接到数字引脚2
 #define DHTTYPE DHT11 // 使用DHT11传感器
-#define PRODUCT_KEY "xxx"
-#define DEVICE_KEY "xxx"
-#define TOPIC_PREFIX "/sys/" PRODUCT_KEY "/" DEVICE_KEY
-#define TOPIC_DATA_PUBLISH TOPIC_PREFIX "/uplink/data"
-#define TOPIC_STATUS_PUBLISH TOPIC_PREFIX "/uplink/status"
-
 const unsigned long CHECK_INTERVAL = 5000; // 5秒检测一次WiFi状态
 const unsigned long COLLECT_INTERVAL = 5000;
 const unsigned long STATUS_PUBLISH_INTERVAL = 3000;
 const unsigned long RECONNECT_MQTT_INTERVAL = 10000;
 
-// Wi-Fi配置
-const char *WIFI_SSID = "xxx";
-const char *WIFI_PASSWORD = "xxx";
 IPAddress primaryDNS(233, 5, 5, 5);         // 主DNS
 IPAddress secondaryDNS(114, 114, 114, 114); // 备用DNS
-
-// MQTT服务器信息
-const char *MQTT_SERVER = "127.0.0.1"; // MQTT服务器地址
-const int MQTT_PORT = 1234;            // MQTTS默认端口，请确认
-const char *MQTT_USER = "admin";       // 用户名
-const char *MQTT_PASSWORD = "xxxxxx";  // 密码
-
-// 设备配置信息
-const int DATA_INTERVAL = 15;  // 15秒推送一次温湿度数据
-const int STATUS_INTERVAL = 3; // 3秒推送一次状态信息
 
 // 初始化DHT传感器
 DHT dht(DHTPIN, DHTTYPE);
@@ -43,11 +26,333 @@ DHT dht(DHTPIN, DHTTYPE);
 // mqtt client
 WiFiClientSecure espClient;
 PubSubClient mqttClient(espClient);
+Preferences preferences;
+DeviceConfig config;
+String serialLine;
 
 unsigned long lastWiFiConnTime = 0;
 unsigned long lastMQTTConnTime = 0;
 unsigned long lastSensorRead = 0;
 unsigned long lastPublishStatusTime = 0;
+
+DeviceConfig defaultConfig()
+{
+  DeviceConfig c;
+  c.productKey = "";
+  c.deviceKey = "";
+  c.deviceRole = "standalone";
+  c.deviceName = "";
+  c.deviceVersion = "";
+  c.wifiSsid = "";
+  c.wifiPassword = "";
+  c.mqttHost = "";
+  c.mqttPort = 1883;
+  c.mqttUser = "";
+  c.mqttPassword = "";
+  c.espnowMasterMac = "";
+  c.espnowFixedChannel = 0;
+  return c;
+}
+
+bool isStandaloneRole(const DeviceConfig &c)
+{
+  return c.deviceRole == "standalone";
+}
+
+bool isStandaloneRole()
+{
+  return isStandaloneRole(config);
+}
+
+bool isConfigReady(const DeviceConfig &c)
+{
+  if (c.productKey.length() == 0 ||
+      c.deviceKey.length() == 0 ||
+      c.deviceRole.length() == 0)
+  {
+    return false;
+  }
+
+  if (c.espnowFixedChannel < 0 || c.espnowFixedChannel > 13)
+  {
+    return false;
+  }
+
+  if (c.deviceRole == "standalone")
+  {
+    return c.wifiSsid.length() > 0 &&
+           c.mqttHost.length() > 0 &&
+           c.mqttPort > 0;
+  }
+
+  if (c.deviceRole == "espnow_slave")
+  {
+    return c.espnowMasterMac.length() > 0;
+  }
+
+  return false;
+}
+
+bool isConfigReady()
+{
+  return isConfigReady(config);
+}
+
+void loadConfig()
+{
+  DeviceConfig defaults = defaultConfig();
+  preferences.begin("thcfg", true);
+  config.productKey = preferences.getString("product_key", defaults.productKey);
+  config.deviceKey = preferences.getString("device_key", defaults.deviceKey);
+  config.deviceRole = preferences.getString("role", defaults.deviceRole);
+  config.deviceName = preferences.getString("device_name", defaults.deviceName);
+  config.deviceVersion = preferences.getString("device_version", defaults.deviceVersion);
+  config.wifiSsid = preferences.getString("wifi_ssid", defaults.wifiSsid);
+  config.wifiPassword = preferences.getString("wifi_pass", defaults.wifiPassword);
+  config.mqttHost = preferences.getString("mqtt_host", defaults.mqttHost);
+  config.mqttPort = preferences.getInt("mqtt_port", defaults.mqttPort);
+  config.mqttUser = preferences.getString("mqtt_user", defaults.mqttUser);
+  config.mqttPassword = preferences.getString("mqtt_pass", defaults.mqttPassword);
+  config.espnowMasterMac = preferences.getString("espnow_master_mac", defaults.espnowMasterMac);
+  config.espnowFixedChannel = preferences.getInt("espnow_fixed_ch", defaults.espnowFixedChannel);
+  preferences.end();
+}
+
+void saveConfig(const DeviceConfig &c)
+{
+  preferences.begin("thcfg", false);
+  preferences.putString("product_key", c.productKey);
+  preferences.putString("device_key", c.deviceKey);
+  preferences.putString("role", c.deviceRole);
+  preferences.putString("device_name", c.deviceName);
+  preferences.putString("device_version", c.deviceVersion);
+  preferences.putString("wifi_ssid", c.wifiSsid);
+  preferences.putString("wifi_pass", c.wifiPassword);
+  preferences.putString("mqtt_host", c.mqttHost);
+  preferences.putInt("mqtt_port", c.mqttPort);
+  preferences.putString("mqtt_user", c.mqttUser);
+  preferences.putString("mqtt_pass", c.mqttPassword);
+  preferences.putString("espnow_master_mac", c.espnowMasterMac);
+  preferences.putInt("espnow_fixed_ch", c.espnowFixedChannel);
+  preferences.end();
+}
+
+String topicPath(const char *suffix)
+{
+  String topic = "/sys/";
+  topic += config.productKey;
+  topic += "/";
+  topic += config.deviceKey;
+  topic += "/";
+  topic += suffix;
+  return topic;
+}
+
+void writeConfigJson(JsonObject target, const DeviceConfig &c)
+{
+  target["product_key"] = c.productKey;
+  target["device_key"] = c.deviceKey;
+  target["device_role"] = c.deviceRole;
+
+  JsonObject device = target["device"].to<JsonObject>();
+  device["name"] = c.deviceName;
+  device["version"] = c.deviceVersion;
+  device["chip"] = ESP.getChipModel();
+  device["mac"] = WiFi.macAddress();
+  device["flash"] = ESP.getFlashChipSize();
+
+  JsonObject wifi = target["wifi"].to<JsonObject>();
+  wifi["ssid"] = c.wifiSsid;
+  wifi["password"] = c.wifiPassword;
+
+  JsonObject mqtt = target["mqtt"].to<JsonObject>();
+  mqtt["host"] = c.mqttHost;
+  mqtt["port"] = c.mqttPort;
+  mqtt["user"] = c.mqttUser;
+  mqtt["password"] = c.mqttPassword;
+
+  JsonObject espnow = target["espnow"].to<JsonObject>();
+  espnow["master_mac"] = c.espnowMasterMac;
+  espnow["fixed_channel"] = c.espnowFixedChannel;
+}
+
+void sendJson(JsonDocument &doc)
+{
+  serializeJson(doc, Serial);
+  Serial.println();
+}
+
+void sendError(const char *cmd, const char *message)
+{
+  JsonDocument doc;
+  doc["status"] = "error";
+  doc["cmd"] = cmd;
+  doc["error"] = message;
+  sendJson(doc);
+}
+
+void sendHello()
+{
+  JsonDocument doc;
+  doc["status"] = "ok";
+  sendJson(doc);
+}
+
+void sendCurrentConfig(const char *cmd)
+{
+  JsonDocument doc;
+  doc["status"] = "ok";
+  doc["cmd"] = cmd;
+  doc["configured"] = isConfigReady();
+  JsonObject cfg = doc["config"].to<JsonObject>();
+  writeConfigJson(cfg, config);
+  sendJson(doc);
+}
+
+bool applyConfigJson(JsonObjectConst source, DeviceConfig &target)
+{
+  if (source["product_key"].is<const char *>())
+    target.productKey = source["product_key"].as<String>();
+  if (source["device_key"].is<const char *>())
+    target.deviceKey = source["device_key"].as<String>();
+  if (source["device_role"].is<const char *>())
+    target.deviceRole = source["device_role"].as<String>();
+
+  JsonObjectConst device = source["device"].as<JsonObjectConst>();
+  if (device["name"].is<const char *>())
+    target.deviceName = device["name"].as<String>();
+  if (device["version"].is<const char *>())
+    target.deviceVersion = device["version"].as<String>();
+
+  JsonObjectConst wifi = source["wifi"].as<JsonObjectConst>();
+  if (wifi["ssid"].is<const char *>())
+    target.wifiSsid = wifi["ssid"].as<String>();
+  if (wifi["password"].is<const char *>())
+    target.wifiPassword = wifi["password"].as<String>();
+
+  JsonObjectConst mqtt = source["mqtt"].as<JsonObjectConst>();
+  if (mqtt["host"].is<const char *>())
+    target.mqttHost = mqtt["host"].as<String>();
+  if (mqtt["port"].is<int>())
+    target.mqttPort = mqtt["port"].as<int>();
+  if (mqtt["user"].is<const char *>())
+    target.mqttUser = mqtt["user"].as<String>();
+  if (mqtt["password"].is<const char *>())
+    target.mqttPassword = mqtt["password"].as<String>();
+
+  JsonObjectConst espnow = source["espnow"].as<JsonObjectConst>();
+  if (espnow["master_mac"].is<const char *>())
+    target.espnowMasterMac = espnow["master_mac"].as<String>();
+  if (espnow["fixed_channel"].is<int>())
+    target.espnowFixedChannel = espnow["fixed_channel"].as<int>();
+
+  return isConfigReady(target);
+}
+
+void handleSerialCommand(const String &line)
+{
+  if (line == "hello")
+  {
+    sendHello();
+    return;
+  }
+
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, line);
+  if (err)
+  {
+    sendError("unknown", "invalid json");
+    return;
+  }
+
+  const char *cmd = doc["cmd"] | "";
+  if (strcmp(cmd, "hello") == 0)
+  {
+    sendHello();
+    return;
+  }
+
+  if (strcmp(cmd, "get_config") == 0)
+  {
+    sendCurrentConfig(cmd);
+    return;
+  }
+
+  if (strcmp(cmd, "set_config") == 0 || strcmp(cmd, "write_config") == 0)
+  {
+    JsonObjectConst cfg = doc["config"].as<JsonObjectConst>();
+    if (cfg.isNull())
+    {
+      sendError(cmd, "missing config");
+      return;
+    }
+
+    DeviceConfig next = config;
+    if (!applyConfigJson(cfg, next))
+    {
+      sendError(cmd, "invalid config");
+      return;
+    }
+
+    saveConfig(next);
+    config = next;
+    if (isConfigReady() && isStandaloneRole())
+    {
+      mqttClient.setServer(config.mqttHost.c_str(), config.mqttPort);
+    }
+
+    bool shouldRestart = doc["restart"] | true;
+    JsonDocument res;
+    res["status"] = "ok";
+    res["cmd"] = cmd;
+    res["configured"] = isConfigReady();
+    res["restart"] = shouldRestart;
+    sendJson(res);
+
+    if (shouldRestart)
+    {
+      delay(300);
+      ESP.restart();
+    }
+    else
+    {
+      mqttClient.disconnect();
+      WiFi.disconnect();
+      lastWiFiConnTime = 0;
+      lastMQTTConnTime = 0;
+    }
+    return;
+  }
+
+  sendError(cmd, "unknown cmd");
+}
+
+void processSerialCommands()
+{
+  while (Serial.available() > 0)
+  {
+    char ch = Serial.read();
+    if (ch == '\r')
+    {
+      continue;
+    }
+    if (ch == '\n')
+    {
+      serialLine.trim();
+      if (serialLine.length() > 0)
+      {
+        handleSerialCommand(serialLine);
+      }
+      serialLine = "";
+      continue;
+    }
+
+    if (serialLine.length() < 1024)
+    {
+      serialLine += ch;
+    }
+  }
+}
 
 TempHumData collectTempHumData()
 {
@@ -74,12 +379,18 @@ TempHumData collectTempHumData()
 // 连接WiFi
 OperationResult connectWiFi()
 {
+  if (!isConfigReady() || !isStandaloneRole())
+  {
+    return {RES_FAIL, "device is not configured"};
+  }
+
   Serial.println("\nstart to connnect WiFi");
-  Serial.printf("SSID: %s\n", WIFI_SSID);
+  Serial.printf("SSID: %s\n", config.wifiSsid.c_str());
   Serial.printf("MAC: %s\n", WiFi.macAddress().c_str());
   delay(100);
 
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  lastWiFiConnTime = millis();
+  WiFi.begin(config.wifiSsid.c_str(), config.wifiPassword.c_str());
 
   Serial.print("  connecting");
   unsigned long startTime = millis();
@@ -88,6 +399,7 @@ OperationResult connectWiFi()
   // 添加超时机制
   while (WiFi.status() != WL_CONNECTED)
   {
+    processSerialCommands();
     delay(500);
     Serial.print(".");
 
@@ -97,7 +409,6 @@ OperationResult connectWiFi()
       return {RES_FAIL, "connect wifi timeout"};
     }
   }
-  lastWiFiConnTime = millis();
   Serial.println();
   return {RES_OK, "success"};
 }
@@ -122,14 +433,21 @@ OperationResult reconnectWiFi()
 // 连接MQTT服务器
 OperationResult connectMQTT()
 {
+  if (!isConfigReady() || !isStandaloneRole())
+  {
+    return {RES_FAIL, "device is not configured"};
+  }
+
   Serial.println("\nconnect to mqtt");
-  Serial.print(MQTT_SERVER);
+  Serial.print(config.mqttHost);
   Serial.print(":");
-  Serial.println(MQTT_PORT);
-  Serial.printf("client id: %s\n", DEVICE_KEY);
+  Serial.println(config.mqttPort);
+  Serial.printf("client id: %s\n", config.deviceKey.c_str());
 
   // 连接成功，直接返回
-  if (mqttClient.connect(DEVICE_KEY, MQTT_USER, MQTT_PASSWORD))
+  const char *mqttUser = config.mqttUser.length() > 0 ? config.mqttUser.c_str() : nullptr;
+  const char *mqttPassword = config.mqttPassword.length() > 0 ? config.mqttPassword.c_str() : nullptr;
+  if (mqttClient.connect(config.deviceKey.c_str(), mqttUser, mqttPassword))
   {
     return {RES_OK, "MQTT connected"};
   }
@@ -183,6 +501,12 @@ OperationResult connectMQTT()
 
 void initializeEsp32Device()
 {
+  if (!isConfigReady() || !isStandaloneRole())
+  {
+    Serial.println("device is not configured, waiting for serial config");
+    return;
+  }
+
   OperationResult r;
 
   r = connectWiFi();
@@ -237,6 +561,9 @@ void setup()
   Serial.println("🔧 ESP32 DHT11 temperature and humidity collect program.");
   Serial.println("===============================");
 
+  loadConfig();
+  Serial.printf("config status: %s\n", isConfigReady() ? "configured" : "pending");
+
   // 初始化DHT传感器
   Serial.println("init DHT11 sensor");
   dht.begin();
@@ -247,9 +574,18 @@ void setup()
   WiFi.config(INADDR_NONE, INADDR_NONE, INADDR_NONE, primaryDNS, secondaryDNS);
 
   espClient.setInsecure();
-  mqttClient.setServer(MQTT_SERVER, MQTT_PORT);
+  mqttClient.setSocketTimeout(3);
+  if (isConfigReady() && isStandaloneRole())
+  {
+    mqttClient.setServer(config.mqttHost.c_str(), config.mqttPort);
+    lastWiFiConnTime = millis() - CHECK_INTERVAL - 1;
+    lastMQTTConnTime = millis() - RECONNECT_MQTT_INTERVAL - 1;
+  }
 
-  initializeEsp32Device();
+  if (!isConfigReady())
+  {
+    Serial.println("device is not configured, waiting for serial config");
+  }
 
   // 初始化时区
   configTime(8 * 3600, 0,
@@ -261,7 +597,21 @@ void setup()
 
 void loop()
 {
+  processSerialCommands();
+
   unsigned long currentTime = millis();
+
+  if (!isConfigReady())
+  {
+    delay(100);
+    return;
+  }
+
+  if (!isStandaloneRole())
+  {
+    delay(500);
+    return;
+  }
 
   // 检查WiFi状态
   // 如果WiFi断开，尝试重连
@@ -295,9 +645,10 @@ void loop()
   {
     lastPublishStatusTime = currentTime;
 
-    char jsonBuffer[64];
-    buildDeviceStatusPayloadJson(jsonBuffer, TimeHelper::now().timestamp(), DEVICE_KEY, sizeof(jsonBuffer));
-    mqttClient.publish(TOPIC_STATUS_PUBLISH, jsonBuffer);
+    char jsonBuffer[128];
+    buildDeviceStatusPayloadJson(jsonBuffer, TimeHelper::now().timestamp(), config.deviceKey.c_str(), sizeof(jsonBuffer));
+    String topic = topicPath("uplink/status");
+    mqttClient.publish(topic.c_str(), jsonBuffer);
     Serial.println(jsonBuffer);
   }
 
@@ -309,10 +660,11 @@ void loop()
     TempHumData sensorData = collectTempHumData();
     if (sensorData.valid && isWifiConnected() && isMQTTConneced())
     {
-      TempHumPayload payload = {DEVICE_KEY, TimeHelper::now().timestamp(), sensorData};
+      TempHumPayload payload = {config.deviceKey.c_str(), TimeHelper::now().timestamp(), sensorData};
       char jsonBuffer[256];
       buildTempHumPayloadJson(payload, TimeHelper::now().timestamp(), jsonBuffer, sizeof(jsonBuffer));
-      mqttClient.publish(TOPIC_DATA_PUBLISH, jsonBuffer);
+      String topic = topicPath("uplink/data");
+      mqttClient.publish(topic.c_str(), jsonBuffer);
       Serial.println(jsonBuffer);
     }
   }
