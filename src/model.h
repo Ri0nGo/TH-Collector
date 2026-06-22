@@ -10,6 +10,12 @@ struct DeviceConfig
     String deviceRole;
     String deviceName;
     String deviceVersion;
+    String sensorType;
+    int sensorPin;
+    unsigned long sensorCollectIntervalMs;
+    String temperatureKey;
+    String humidityKey;
+    String heatIndexKey;
     String wifiSsid;
     String wifiPassword;
     String mqttHost;

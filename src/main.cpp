@@ -9,19 +9,16 @@
 #include "model.h"
 #include "utils.h"
 
-// 定义DHT11连接的引脚和类型
-#define DHTPIN 2      // 数据引脚连接到数字引脚2
 #define DHTTYPE DHT11 // 使用DHT11传感器
 const unsigned long CHECK_INTERVAL = 5000; // 5秒检测一次WiFi状态
-const unsigned long COLLECT_INTERVAL = 5000;
 const unsigned long STATUS_PUBLISH_INTERVAL = 3000;
 const unsigned long RECONNECT_MQTT_INTERVAL = 10000;
 
 IPAddress primaryDNS(233, 5, 5, 5);         // 主DNS
 IPAddress secondaryDNS(114, 114, 114, 114); // 备用DNS
 
-// 初始化DHT传感器
-DHT dht(DHTPIN, DHTTYPE);
+// DHT pin is loaded from NVS, so the sensor is created after config load.
+DHT *dht = nullptr;
 
 // mqtt client
 WiFiClientSecure espClient;
@@ -29,6 +26,8 @@ PubSubClient mqttClient(espClient);
 Preferences preferences;
 DeviceConfig config;
 String serialLine;
+
+void initializeDhtSensor();
 
 unsigned long lastWiFiConnTime = 0;
 unsigned long lastMQTTConnTime = 0;
@@ -43,6 +42,12 @@ DeviceConfig defaultConfig()
   c.deviceRole = "standalone";
   c.deviceName = "";
   c.deviceVersion = "";
+  c.sensorType = "dht11";
+  c.sensorPin = 2;
+  c.sensorCollectIntervalMs = 5000;
+  c.temperatureKey = "t";
+  c.humidityKey = "h";
+  c.heatIndexKey = "p_t";
   c.wifiSsid = "";
   c.wifiPassword = "";
   c.mqttHost = "";
@@ -78,6 +83,16 @@ bool isConfigReady(const DeviceConfig &c)
     return false;
   }
 
+  if (c.sensorType != "dht11" ||
+      c.sensorPin < 0 ||
+      c.sensorCollectIntervalMs == 0 ||
+      c.temperatureKey.length() == 0 ||
+      c.humidityKey.length() == 0 ||
+      c.heatIndexKey.length() == 0)
+  {
+    return false;
+  }
+
   if (c.deviceRole == "standalone")
   {
     return c.wifiSsid.length() > 0 &&
@@ -107,6 +122,12 @@ void loadConfig()
   config.deviceRole = preferences.getString("role", defaults.deviceRole);
   config.deviceName = preferences.getString("device_name", defaults.deviceName);
   config.deviceVersion = preferences.getString("device_version", defaults.deviceVersion);
+  config.sensorType = preferences.getString("sensor_type", defaults.sensorType);
+  config.sensorPin = preferences.getInt("sensor_pin", defaults.sensorPin);
+  config.sensorCollectIntervalMs = preferences.getULong("sensor_collect_ms", defaults.sensorCollectIntervalMs);
+  config.temperatureKey = preferences.getString("sensor_key_t", defaults.temperatureKey);
+  config.humidityKey = preferences.getString("sensor_key_h", defaults.humidityKey);
+  config.heatIndexKey = preferences.getString("sensor_key_pt", defaults.heatIndexKey);
   config.wifiSsid = preferences.getString("wifi_ssid", defaults.wifiSsid);
   config.wifiPassword = preferences.getString("wifi_pass", defaults.wifiPassword);
   config.mqttHost = preferences.getString("mqtt_host", defaults.mqttHost);
@@ -126,6 +147,12 @@ void saveConfig(const DeviceConfig &c)
   preferences.putString("role", c.deviceRole);
   preferences.putString("device_name", c.deviceName);
   preferences.putString("device_version", c.deviceVersion);
+  preferences.putString("sensor_type", c.sensorType);
+  preferences.putInt("sensor_pin", c.sensorPin);
+  preferences.putULong("sensor_collect_ms", c.sensorCollectIntervalMs);
+  preferences.putString("sensor_key_t", c.temperatureKey);
+  preferences.putString("sensor_key_h", c.humidityKey);
+  preferences.putString("sensor_key_pt", c.heatIndexKey);
   preferences.putString("wifi_ssid", c.wifiSsid);
   preferences.putString("wifi_pass", c.wifiPassword);
   preferences.putString("mqtt_host", c.mqttHost);
@@ -160,6 +187,15 @@ void writeConfigJson(JsonObject target, const DeviceConfig &c)
   device["chip"] = ESP.getChipModel();
   device["mac"] = WiFi.macAddress();
   device["flash"] = ESP.getFlashChipSize();
+
+  JsonObject sensor = target["sensor"].to<JsonObject>();
+  sensor["type"] = c.sensorType;
+  sensor["pin"] = c.sensorPin;
+  sensor["collect_interval_ms"] = c.sensorCollectIntervalMs;
+  JsonObject dataKeys = sensor["data_keys"].to<JsonObject>();
+  dataKeys["temperature"] = c.temperatureKey;
+  dataKeys["humidity"] = c.humidityKey;
+  dataKeys["heat_index"] = c.heatIndexKey;
 
   JsonObject wifi = target["wifi"].to<JsonObject>();
   wifi["ssid"] = c.wifiSsid;
@@ -223,6 +259,21 @@ bool applyConfigJson(JsonObjectConst source, DeviceConfig &target)
     target.deviceName = device["name"].as<String>();
   if (device["version"].is<const char *>())
     target.deviceVersion = device["version"].as<String>();
+
+  JsonObjectConst sensor = source["sensor"].as<JsonObjectConst>();
+  if (sensor["type"].is<const char *>())
+    target.sensorType = sensor["type"].as<String>();
+  if (sensor["pin"].is<int>())
+    target.sensorPin = sensor["pin"].as<int>();
+  if (!sensor["collect_interval_ms"].isNull())
+    target.sensorCollectIntervalMs = sensor["collect_interval_ms"].as<unsigned long>();
+  JsonObjectConst dataKeys = sensor["data_keys"].as<JsonObjectConst>();
+  if (dataKeys["temperature"].is<const char *>())
+    target.temperatureKey = dataKeys["temperature"].as<String>();
+  if (dataKeys["humidity"].is<const char *>())
+    target.humidityKey = dataKeys["humidity"].as<String>();
+  if (dataKeys["heat_index"].is<const char *>())
+    target.heatIndexKey = dataKeys["heat_index"].as<String>();
 
   JsonObjectConst wifi = source["wifi"].as<JsonObjectConst>();
   if (wifi["ssid"].is<const char *>())
@@ -316,6 +367,12 @@ void handleSerialCommand(const String &line)
     }
     else
     {
+      if (dht != nullptr)
+      {
+        delete dht;
+        dht = nullptr;
+      }
+      initializeDhtSensor();
       mqttClient.disconnect();
       WiFi.disconnect();
       lastWiFiConnTime = 0;
@@ -359,8 +416,14 @@ TempHumData collectTempHumData()
   TempHumData data;
   data.valid = false;
 
-  float humidity = dht.readHumidity();
-  float temperature = dht.readTemperature();
+  if (dht == nullptr)
+  {
+    Serial.println("DHT sensor is not initialized");
+    return data;
+  }
+
+  float humidity = dht->readHumidity();
+  float temperature = dht->readTemperature();
 
   if (isnan(humidity) || isnan(temperature))
   {
@@ -370,10 +433,22 @@ TempHumData collectTempHumData()
 
   data.humidity = humidity;
   data.temperature = temperature;
-  data.heatIndex = dht.computeHeatIndex(temperature, humidity, false);
+  data.heatIndex = dht->computeHeatIndex(temperature, humidity, false);
   data.valid = true;
 
   return data;
+}
+
+void initializeDhtSensor()
+{
+  if (dht != nullptr)
+  {
+    delete dht;
+    dht = nullptr;
+  }
+
+  dht = new DHT(config.sensorPin, DHTTYPE);
+  dht->begin();
 }
 
 // 连接WiFi
@@ -565,8 +640,8 @@ void setup()
   Serial.printf("config status: %s\n", isConfigReady() ? "configured" : "pending");
 
   // 初始化DHT传感器
-  Serial.println("init DHT11 sensor");
-  dht.begin();
+  Serial.printf("init DHT11 sensor, GPIO: %d\n", config.sensorPin);
+  initializeDhtSensor();
   delay(2000); // 给传感器初始化时间
 
   // 初始化wifi和mqtt
@@ -653,7 +728,7 @@ void loop()
   }
 
   // 采集温湿度数据
-  if (currentTime - lastSensorRead > COLLECT_INTERVAL)
+  if (currentTime - lastSensorRead > config.sensorCollectIntervalMs)
   {
     lastSensorRead = currentTime;
     // Serial.printf("start collect data, currentTime: %d, lastSensorRead: %d\n", currentTime, lastSensorRead);
@@ -661,8 +736,8 @@ void loop()
     if (sensorData.valid && isWifiConnected() && isMQTTConneced())
     {
       TempHumPayload payload = {config.deviceKey.c_str(), TimeHelper::now().timestamp(), sensorData};
-      char jsonBuffer[256];
-      buildTempHumPayloadJson(payload, TimeHelper::now().timestamp(), jsonBuffer, sizeof(jsonBuffer));
+      char jsonBuffer[512];
+      buildTempHumPayloadJson(payload, TimeHelper::now().timestamp(), config, jsonBuffer, sizeof(jsonBuffer));
       String topic = topicPath("uplink/data");
       mqttClient.publish(topic.c_str(), jsonBuffer);
       Serial.println(jsonBuffer);

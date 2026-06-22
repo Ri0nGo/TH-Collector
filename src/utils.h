@@ -47,14 +47,17 @@ public:
 private:
     TimeHelper() {} // 不缓存时间
 };
-void buildTempHumPayloadJson(const TempHumPayload &payload, int ts, char *buffer, size_t len)
+void buildTempHumPayloadJson(const TempHumPayload &payload, int ts, const DeviceConfig &config, char *buffer, size_t len)
 {
     snprintf(buffer, len,
-             "{\"key\":\"%s\",\"ts\":%d,\"data\":{\"t\":%.2f,\"h\":%.2f,\"p_t\":%.2f}}",
+             "{\"key\":\"%s\",\"ts\":%d,\"data\":{\"%s\":%.2f,\"%s\":%.2f,\"%s\":%.2f}}",
              payload.key,
              ts,
+             config.temperatureKey.c_str(),
              payload.data.temperature,
+             config.humidityKey.c_str(),
              payload.data.humidity,
+             config.heatIndexKey.c_str(),
              payload.data.heatIndex);
 }
 

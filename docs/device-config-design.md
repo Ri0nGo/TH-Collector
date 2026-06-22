@@ -1,6 +1,6 @@
 # 设备配置设计说明
 
-本文档定义 TH-Collector 固件的设备配置协议。目标是让同一份固件可以烧录到不同设备，设备身份、硬件描述、网络参数和运行角色通过串口写入 ESP32 NVS 持久化存储。
+本文档定义 TH-Collector 固件的设备配置协议。目标是让同一份固件可以烧录到不同设备，设备身份、硬件描述、DHT11 传感器参数、网络参数和运行角色通过串口写入 ESP32 NVS 持久化存储。
 
 ## 设计目标
 
@@ -12,6 +12,7 @@
 - 不兼容旧字段 `device_id` 和 `mqtt_topic_prefix`，旧配置需要重新写入。
 - `hello` 只用于确认串口通信可用，不返回设备信息。
 - 设备配置和硬件信息通过 `get_config` 返回。
+- DHT11 GPIO、采集间隔和上传字段名通过 `sensor` 分组配置，并提供默认值。
 
 ## 角色定义
 
@@ -32,6 +33,7 @@
 | `device_key` | string | 设备 Key，用于上报 payload 的 `key` 字段，也作为 MQTT client id。 |
 | `device_role` | string | 设备角色，可选 `standalone` 或 `espnow_slave`。 |
 | `device` | object | 设备信息。`name`、`version` 可写入；`chip`、`mac`、`flash` 由设备运行时读取，只在 `get_config` 返回。 |
+| `sensor` | object | DHT11 传感器配置。 |
 | `wifi` | object | WiFi 配置，仅 `standalone` 使用。 |
 | `mqtt` | object | MQTT 配置，仅 `standalone` 使用。 |
 | `espnow` | object | ESP-NOW 配置，仅 `espnow_slave` 使用。 |
@@ -45,6 +47,23 @@
 | `chip` | string | 运行时读取 | 芯片型号，例如 `ESP32-C3`。只在 `get_config` 返回。 |
 | `mac` | string | 运行时读取 | WiFi MAC 地址。只在 `get_config` 返回。 |
 | `flash` | number | 运行时读取 | Flash 容量，单位字节。只在 `get_config` 返回。 |
+
+`sensor` 字段：
+
+| 字段 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `type` | string | `dht11` | 传感器类型，当前只支持 `dht11`。 |
+| `pin` | number | `2` | DHT11 DATA 接入的 ESP32-C3 GPIO，默认 `GPIO2`。 |
+| `collect_interval_ms` | number | `5000` | 温湿度采集和上报间隔，单位毫秒。 |
+| `data_keys` | object | 见下表 | 上报 payload 中 `data` 字段的字段名映射。 |
+
+`sensor.data_keys` 字段：
+
+| 字段 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `temperature` | string | `t` | 温度字段名。 |
+| `humidity` | string | `h` | 湿度字段名。 |
+| `heat_index` | string | `p_t` | 体感温度字段名。 |
 
 `wifi` 字段：
 
@@ -88,6 +107,12 @@
 
 - `device.name`
 - `device.version`
+- `sensor.type`
+- `sensor.pin`
+- `sensor.collect_interval_ms`
+- `sensor.data_keys.temperature`
+- `sensor.data_keys.humidity`
+- `sensor.data_keys.heat_index`
 - `wifi.password`
 - `mqtt.user`
 - `mqtt.password`
@@ -107,6 +132,12 @@
 
 - `device.name`
 - `device.version`
+- `sensor.type`
+- `sensor.pin`
+- `sensor.collect_interval_ms`
+- `sensor.data_keys.temperature`
+- `sensor.data_keys.humidity`
+- `sensor.data_keys.heat_index`
 - `espnow.fixed_channel`
 
 如果 `espnow.fixed_channel` 未填写，设备启动后从信道 `1` 到 `13` 依次测试，找到可以与 `espnow.master_mac` 通信的信道后使用该信道。
@@ -144,6 +175,12 @@
 {"key":"dk_001","ts":1710000000,"data":{"t":25.20,"h":60.10,"p_t":26.00}}
 ```
 
+如果 `sensor.data_keys` 修改为其他字段名，上报 payload 中的 `data` 字段名也随之改变。例如 `temperature=temp`、`humidity=hum`、`heat_index=feel_temp` 时：
+
+```json
+{"key":"dk_001","ts":1710000000,"data":{"temp":25.20,"hum":60.10,"feel_temp":26.00}}
+```
+
 状态数据示例：
 
 ```json
@@ -164,7 +201,7 @@
 | --- | --- | --- | --- |
 | `hello` | 检测设备是否在线，确认串口通信正常。 | 否 | 配置工具扫描串口设备。 |
 | `get_config` | 读取当前配置和运行时设备信息。 | 否 | 配置工具展示当前设备配置。 |
-| `set_config` | 写入新配置到 NVS。 | 是 | 首次烧录后写入设备身份、角色、WiFi、MQTT 或 ESP-NOW 参数。 |
+| `set_config` | 写入新配置到 NVS。 | 是 | 首次烧录后写入设备身份、角色、传感器、WiFi、MQTT 或 ESP-NOW 参数。 |
 | `write_config` | `set_config` 的兼容命令。 | 是 | 兼容旧配置工具。 |
 
 ### 指令处理规则
@@ -239,6 +276,16 @@ hello
       "mac": "A0:B7:65:12:34:56",
       "flash": 4194304
     },
+    "sensor": {
+      "type": "dht11",
+      "pin": 2,
+      "collect_interval_ms": 5000,
+      "data_keys": {
+        "temperature": "t",
+        "humidity": "h",
+        "heat_index": "p_t"
+      }
+    },
     "wifi": {
       "ssid": "HomeWiFi",
       "password": "password"
@@ -290,6 +337,16 @@ hello
       "name": "ESP32-C3 TH Collector",
       "version": "1.0.0"
     },
+    "sensor": {
+      "type": "dht11",
+      "pin": 2,
+      "collect_interval_ms": 5000,
+      "data_keys": {
+        "temperature": "t",
+        "humidity": "h",
+        "heat_index": "p_t"
+      }
+    },
     "wifi": {
       "ssid": "HomeWiFi",
       "password": "password"
@@ -330,6 +387,16 @@ hello
       "name": "ESP32-C3 TH Collector",
       "version": "1.0.0"
     },
+    "sensor": {
+      "type": "dht11",
+      "pin": 2,
+      "collect_interval_ms": 5000,
+      "data_keys": {
+        "temperature": "t",
+        "humidity": "h",
+        "heat_index": "p_t"
+      }
+    },
     "espnow": {
       "master_mac": "AA:BB:CC:DD:EE:FF",
       "fixed_channel": 6
@@ -353,6 +420,16 @@ hello
       "name": "ESP32-C3 TH Collector",
       "version": "1.0.0"
     },
+    "sensor": {
+      "type": "dht11",
+      "pin": 2,
+      "collect_interval_ms": 5000,
+      "data_keys": {
+        "temperature": "t",
+        "humidity": "h",
+        "heat_index": "p_t"
+      }
+    },
     "espnow": {
       "master_mac": "AA:BB:CC:DD:EE:FF"
     }
@@ -373,6 +450,12 @@ hello
 | `role` | `device_role` |
 | `device_name` | `device.name` |
 | `device_version` | `device.version` |
+| `sensor_type` | `sensor.type` |
+| `sensor_pin` | `sensor.pin` |
+| `sensor_collect_ms` | `sensor.collect_interval_ms` |
+| `sensor_key_t` | `sensor.data_keys.temperature` |
+| `sensor_key_h` | `sensor.data_keys.humidity` |
+| `sensor_key_pt` | `sensor.data_keys.heat_index` |
 | `wifi_ssid` | `wifi.ssid` |
 | `wifi_pass` | `wifi.password` |
 | `mqtt_host` | `mqtt.host` |
@@ -403,10 +486,10 @@ hello
 设备每次上电或重启后按以下流程执行：
 
 1. 初始化串口，波特率使用 `115200`。
-2. 初始化 DHT11 传感器。
-3. 初始化 WiFi 模块为 `WIFI_STA`。
-4. 从 NVS 命名空间 `thcfg` 读取配置。
-5. 校验 `product_key`、`device_key`、`device_role` 和当前角色需要的必填字段。
+2. 初始化 WiFi 模块为 `WIFI_STA`。
+3. 从 NVS 命名空间 `thcfg` 读取配置。
+4. 按 `sensor.pin` 初始化 DHT11 传感器。
+5. 校验 `product_key`、`device_key`、`device_role`、`sensor` 和当前角色需要的必填字段。
 6. 如果配置不完整，设备不连接 WiFi、MQTT 或 ESP-NOW，只保留串口指令处理能力。
 7. 如果配置完整，设备根据 `device_role` 进入对应运行流程。
 8. 主循环持续处理串口指令，所以设备运行中仍可执行 `hello`、`get_config`、`set_config`。
@@ -448,8 +531,8 @@ hello
 4. 如果 WiFi 或 MQTT 未连接，暂不采集上报，等待下一轮重连。
 5. MQTT 已连接时调用 MQTT loop 保持心跳。
 6. 到达状态上报间隔后，向 `/sys/{product_key}/{device_key}/uplink/status` 发布状态 payload。
-7. 到达采集间隔后，读取 DHT11 温度、湿度和体感温度。
-8. 如果传感器读数有效，向 `/sys/{product_key}/{device_key}/uplink/data` 发布温湿度 payload。
+7. 到达 `sensor.collect_interval_ms` 后，读取 DHT11 温度、湿度和体感温度。
+8. 如果传感器读数有效，按 `sensor.data_keys` 生成字段名，并向 `/sys/{product_key}/{device_key}/uplink/data` 发布温湿度 payload。
 9. 上报 payload 中的 `key` 固定使用 `device_key`。
 
 `standalone` 状态上报 payload：
@@ -491,8 +574,8 @@ hello
 
 1. 每轮循环先处理串口指令。
 2. 如果 ESP-NOW 未初始化成功，继续执行信道探测或等待重新配置。
-3. 到达采集间隔后，读取 DHT11 温度、湿度和体感温度。
-4. 如果传感器读数有效，将数据封装为从节点数据包。
+3. 到达 `sensor.collect_interval_ms` 后，读取 DHT11 温度、湿度和体感温度。
+4. 如果传感器读数有效，按 `sensor.data_keys` 生成字段名，并将数据封装为从节点数据包。
 5. 通过 ESP-NOW 发送给 `espnow.master_mac` 对应的主节点。
 6. 主节点收到后再决定是否转发到 MQTT 或其他上游系统。
 7. 从节点 payload 中的设备标识使用 `device_key`。
@@ -534,6 +617,12 @@ hello
 - `product_key` 不能为空。
 - `device_key` 不能为空。
 - `device_role` 只能是 `standalone` 或 `espnow_slave`。
+- `sensor.type` 只能是 `dht11`。
+- `sensor.pin` 必须是合法 GPIO，默认 `2`。
+- `sensor.collect_interval_ms` 必须大于 `0`，默认 `5000`。
+- `sensor.data_keys.temperature` 不能为空，默认 `t`。
+- `sensor.data_keys.humidity` 不能为空，默认 `h`。
+- `sensor.data_keys.heat_index` 不能为空，默认 `p_t`。
 - `standalone` 下 `wifi.ssid` 不能为空。
 - `standalone` 下 `mqtt.host` 不能为空。
 - `standalone` 下 `mqtt.port` 必须大于 `0`。
@@ -544,9 +633,12 @@ hello
 
 - `hello` 只返回 `{"status":"ok"}`。
 - `get_config` 返回配置和运行时设备信息。
-- `set_config` 入参使用分组结构：`device`、`wifi`、`mqtt`、`espnow`。
+- `set_config` 入参使用分组结构：`device`、`sensor`、`wifi`、`mqtt`、`espnow`。
 - `device.name` 和 `device.version` 是可写入配置。
 - `device.chip`、`device.mac`、`device.flash` 是运行时读取值，不应由配置写入。
+- DHT11 默认使用 `GPIO2`，可通过 `sensor.pin` 修改。
+- 温湿度采集间隔默认 `5000ms`，可通过 `sensor.collect_interval_ms` 修改。
+- 温度、湿度和体感温度的默认上传字段名为 `t`、`h`、`p_t`，可通过 `sensor.data_keys` 修改。
 - `mqtt_topic_prefix` 不应再出现在串口配置、NVS 或代码配置结构中。
 - `device_id` 应统一替换为 `device_key`。
 - MQTT client id 使用 `device_key`。
