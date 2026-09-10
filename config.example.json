@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "product_key": "th_collector",
+  "device_key": "collector_001",
+  "wifi_ssid": "your_wifi",
+  "wifi_password": "your_password",
+  "mqtt_host": "mqtt.example.com",
+  "mqtt_port": 8883,
+  "mqtt_user": "collector_001",
+  "mqtt_password": "your_mqtt_password",
+  "dht_gpio": 2,
+  "dht_type": 11,
+  "collect_interval_ms": 5000,
+  "status_interval_ms": 3000
+}
